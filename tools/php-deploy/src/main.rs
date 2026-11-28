@@ -2295,6 +2295,8 @@ fn upload_directory(
                             .unwrap_or_else(|_| file.strip_prefix(project_root).unwrap_or(file))
                             .to_path_buf()
                     });
+                println!("uploading {}", rel.display());
+                let _ = std::io::stdout().flush();
                 append_sftp_put(&mut batch, server, &rel, file);
             }
             if dry_run {
@@ -2302,7 +2304,20 @@ fn upload_directory(
                 return Ok(());
             }
             run_sftp(server, &batch)?;
+            for file in &files {
+                let rel = file
+                    .strip_prefix(absolute)
+                    .map(|sub| relative.join(sub))
+                    .unwrap_or_else(|_| {
+                        file.strip_prefix(&base_root)
+                            .unwrap_or_else(|_| file.strip_prefix(project_root).unwrap_or(file))
+                            .to_path_buf()
+                    });
+                println!("uploaded {}", rel.display());
+                let _ = std::io::stdout().flush();
+            }
             println!("uploaded directory {} ({} files)", relative.display(), files.len());
+            let _ = std::io::stdout().flush();
         }
         _ => {
             for file in &files {
@@ -2387,7 +2402,11 @@ fn upload_single_file(
     if absolute.is_dir() {
         return upload_directory(server, project_root, relative, absolute, dry_run);
     }
-    match server.protocol.as_str() {
+    if !dry_run {
+        println!("uploading {}", relative.display());
+        let _ = std::io::stdout().flush();
+    }
+    let res = match server.protocol.as_str() {
         "local" | "in-place" => {
             let target = match server.protocol.as_str() {
                 "in-place" => in_place_root(server, project_root)?.join(relative),
@@ -2402,6 +2421,8 @@ fn upload_single_file(
             }
             fs::copy(absolute, &target)?;
             println!("uploaded {}", relative.display());
+            let _ = std::io::stdout().flush();
+            Ok(())
         }
         "sftp" => {
             let mut batch = String::new();
@@ -2412,6 +2433,8 @@ fn upload_single_file(
             }
             run_sftp(server, &batch)?;
             println!("uploaded {}", relative.display());
+            let _ = std::io::stdout().flush();
+            Ok(())
         }
         "ftp" | "ftps" => {
             if dry_run {
@@ -2428,6 +2451,8 @@ fn upload_single_file(
             }
             upload_ftp(server, relative, absolute)?;
             println!("uploaded {}", relative.display());
+            let _ = std::io::stdout().flush();
+            Ok(())
         }
         "webdav" | "webdavs" => {
             if dry_run {
@@ -2445,10 +2470,16 @@ fn upload_single_file(
             }
             upload_webdav(server, relative, absolute)?;
             println!("uploaded {}", relative.display());
+            let _ = std::io::stdout().flush();
+            Ok(())
         }
         other => bail!("unsupported protocol: {other}"),
+    };
+    if let Err(ref e) = res {
+        eprintln!("failed {}: {:#}", relative.display(), e);
+        let _ = std::io::stderr().flush();
     }
-    Ok(())
+    res
 }
 
 fn append_sftp_put(batch: &mut String, server: &Server, relative: &Path, absolute: &Path) {
