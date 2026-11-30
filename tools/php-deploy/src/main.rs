@@ -1165,7 +1165,7 @@ fn run() -> Result<()> {
     match command {
         "status" => print_status(&config, server, &project_root),
         "check" => check_server(server, &project_root, args.dry_run)?,
-        "sync" => sync_server(server, &project_root, args.dry_run)?,
+        "sync" => sync_server(server, &project_root, args.remote_path.as_deref(), args.dry_run)?,
         "upload" => {
             if let (Some(path), Some(from)) = (&args.remote_path, args.from.as_ref().or(args.file.as_ref())) {
                 let relative = normalize_relative_path(path)?;
@@ -1185,7 +1185,7 @@ fn run() -> Result<()> {
                 .clone()
                 .context("download requires --path")?;
             let to = args.to.clone().context("download requires --to")?;
-            download_server(server, &project_root, &path, &to, args.json)?
+            download_server(server, &project_root, &path, &to, args.recursive, args.json)?
         }
         "delete" => {
             let path = args
@@ -1882,15 +1882,92 @@ fn sftp_remote_path(server: &Server, relative: &Path) -> String {
     }
 }
 
+fn download_directory(
+    server: &Server,
+    project_root: &Path,
+    remote_path: &str,
+    target_dir: &Path,
+) -> Result<u64> {
+    fs::create_dir_all(target_dir)?;
+    let entries = match server.protocol.as_str() {
+        "local" | "in-place" => list_local(server, project_root, remote_path)?,
+        "sftp" => list_sftp(server, remote_path)?,
+        "ftp" | "ftps" => list_ftp(server, remote_path)?,
+        "webdav" | "webdavs" => list_webdav(server, remote_path)?,
+        other => bail!("unsupported protocol: {other}"),
+    };
+
+    let mut count = 0;
+    for entry in entries {
+        let child_remote = if remote_path.is_empty() || remote_path == "." {
+            entry.name.clone()
+        } else {
+            format!("{}/{}", remote_path.trim_end_matches('/'), entry.name)
+        };
+        let child_local = target_dir.join(&entry.name);
+        if entry.kind == "dir" {
+            count += download_directory(server, project_root, &child_remote, &child_local)?;
+        } else {
+            let relative = normalize_relative_path(&child_remote)?;
+            if let Some(parent) = child_local.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            match server.protocol.as_str() {
+                "local" | "in-place" => {
+                    let base = match server.protocol.as_str() {
+                        "in-place" => in_place_root(server, project_root)?,
+                        _ => PathBuf::from(&server.remote_root),
+                    };
+                    let source = resolve_local_remote_path(&base.to_string_lossy(), &relative)?;
+                    if source.exists() && !source.is_dir() {
+                        fs::copy(&source, &child_local)?;
+                    }
+                }
+                "sftp" => {
+                    let remote = sftp_remote_path(server, &relative);
+                    let batch = format!(
+                        "get \"{remote}\" \"{}\"\n",
+                        child_local.to_string_lossy().replace('"', "\\\"")
+                    );
+                    run_sftp(server, &batch)?;
+                }
+                "ftp" | "ftps" => download_ftp(server, &relative, &child_local)?,
+                "webdav" | "webdavs" => download_webdav(server, &relative, &child_local)?,
+                _ => {}
+            }
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 fn download_server(
     server: &Server,
     project_root: &Path,
     path: &str,
     to: &Path,
+    recursive: bool,
     json: bool,
 ) -> Result<()> {
     let relative = normalize_relative_path(path)?;
     let target = absolute_local_path(to)?;
+
+    if recursive {
+        let count = download_directory(server, project_root, &relative.to_string_lossy(), &target)?;
+        if json {
+            let response = DownloadResponse {
+                server: server.name.clone(),
+                path: path.to_string(),
+                to: target.to_string_lossy().into_owned(),
+                bytes: count,
+            };
+            println!("{}", serde_json::to_string(&response)?);
+        } else {
+            println!("downloaded {path} -> {} ({count} files)", target.display());
+        }
+        return Ok(());
+    }
+
     if target.is_dir() {
         bail!("refusing to overwrite directory: {}", target.display());
     }
@@ -2034,14 +2111,28 @@ fn delete_server(
     Ok(())
 }
 
-fn sync_server(server: &Server, project_root: &Path, dry_run: bool) -> Result<()> {
+fn sync_server(server: &Server, project_root: &Path, subpath: Option<&str>, dry_run: bool) -> Result<()> {
     let root = local_root(server, project_root);
     ensure_in_place(server, project_root)?;
     if server.use_rsync && server.protocol == "sftp" && server.resolved_auth() != SshAuth::Password
+        && subpath.is_none()
     {
         return sync_rsync(server, &root, dry_run);
     }
-    let files = collect_files(&root, &server.exclude)?;
+    let scan_dir = if let Some(p) = subpath {
+        let clean = p.trim_start_matches('/');
+        if clean.is_empty() { root.clone() } else { root.join(clean) }
+    } else {
+        root.clone()
+    };
+    if !scan_dir.exists() {
+        bail!("path does not exist locally: {}", scan_dir.display());
+    }
+    let files = if scan_dir.is_dir() {
+        collect_files(&scan_dir, &server.exclude)?
+    } else {
+        vec![scan_dir.clone()]
+    };
     println!("{} files to deploy", files.len());
 
     match server.protocol.as_str() {
@@ -3639,8 +3730,17 @@ mod tests {
 
         // download into a temp target
         let target = project.join("downloaded-old.php");
-        download_server(&s, &project, "old.php", &target, false).unwrap();
+        download_server(&s, &project, "old.php", &target, false, false).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"<?php // old\n");
+
+        // download directory recursively
+        let dir_target = project.join("downloaded-dir");
+        let dl_count = download_directory(&s, &project, ".", &dir_target).unwrap();
+        assert!(dl_count >= 1);
+        assert!(dir_target.join("old.php").exists());
+
+        // sync_server with subpath
+        sync_server(&s, &project, Some("."), false).unwrap();
 
         // upload a file from the project into webroot
         upload_file(&s, &project, Path::new("a.php"), &project.join("a.php"), false).unwrap();
