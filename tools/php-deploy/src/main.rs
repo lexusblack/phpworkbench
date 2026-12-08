@@ -51,6 +51,27 @@ struct DeleteResponse {
     deleted: bool,
 }
 
+#[derive(Debug, Serialize)]
+struct ChmodResponse {
+    server: String,
+    path: String,
+    mode: String,
+}
+
+#[derive(Debug, Serialize)]
+struct RenameResponse {
+    server: String,
+    from: String,
+    to: String,
+}
+
+#[derive(Debug, Serialize)]
+struct CopyResponse {
+    server: String,
+    from: String,
+    to: String,
+}
+
 #[derive(Debug, Default)]
 struct Args {
     config_path: Option<PathBuf>,
@@ -62,6 +83,7 @@ struct Args {
     remote_path: Option<String>,
     to: Option<PathBuf>,
     from: Option<PathBuf>,
+    mode: Option<String>,
     allow_delete: bool,
     recursive: bool,
     json: bool,
@@ -89,6 +111,7 @@ impl Args {
                 "--path" => parsed.remote_path = Some(args.next().context("--path REMOTE_PATH")?),
                 "--to" => parsed.to = Some(PathBuf::from(args.next().context("--to LOCAL_PATH")?)),
                 "--from" => parsed.from = Some(PathBuf::from(args.next().context("--from LOCAL_PATH")?)),
+                "--mode" => parsed.mode = Some(args.next().context("--mode OCTAL")?),
                 "--json" => parsed.json = true,
                 "--allow-delete" => parsed.allow_delete = true,
                 "--recursive" => parsed.recursive = true,
@@ -761,22 +784,67 @@ fn upload_ftp(server: &Server, relative: &Path, absolute: &Path) -> Result<()> {
     Ok(())
 }
 
-fn delete_ftp(server: &Server, relative: &Path) -> Result<()> {
-    let remote = relative.to_string_lossy().replace('\\', "/");
-    let is_dir = ftp_entry_is_dir(server, relative)?;
+fn ftp_abs_path(server: &Server, relative: &Path) -> String {
+    let rel_str = relative.to_string_lossy().replace('\\', "/");
+    let dir = relative_dir_path(&server.remote_root, &rel_str);
+    if dir.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{dir}")
+    }
+}
+
+fn run_ftp_quotes(server: &Server, quotes: &[String]) -> Result<()> {
     let mut command = with_args(
         curl_transport_command(server)?,
-        &["-sS", "--connect-timeout", "5", "--max-time", "30"],
+        &["-sS", "--connect-timeout", "5", "--max-time", "30", "--list-only"],
     );
     append_curl_auth(&mut command, server.user.as_deref(), server.curl_secret());
-    if is_dir {
-        command.args(["-X", "RMD"]);
-    } else {
-        command.args(["-X", "DELE"]);
+    for q in quotes {
+        command.arg("-Q").arg(q);
     }
-    command.arg(ftp_file_url(server, &remote)?);
+    command.arg(ftp_list_url(server, ".")?);
     run_curl(command, server.curl_secret())?;
     Ok(())
+}
+
+fn delete_ftp(server: &Server, relative: &Path, recursive: bool) -> Result<()> {
+    let is_dir = ftp_entry_is_dir(server, relative)?;
+    if is_dir {
+        if recursive {
+            let rel_str = relative.to_string_lossy().replace('\\', "/");
+            let children = list_ftp(server, &rel_str)?;
+            for child in children {
+                let child_rel = relative.join(&child.name);
+                if child.kind == "dir" {
+                    delete_ftp(server, &child_rel, true)?;
+                } else {
+                    let abs = ftp_abs_path(server, &child_rel);
+                    run_ftp_quotes(server, &[format!("DELE {abs}")])?;
+                }
+            }
+        }
+        let abs = ftp_abs_path(server, relative);
+        run_ftp_quotes(server, &[format!("RMD {abs}")])?;
+    } else {
+        let abs = ftp_abs_path(server, relative);
+        run_ftp_quotes(server, &[format!("DELE {abs}")])?;
+    }
+    Ok(())
+}
+
+fn chmod_ftp(server: &Server, relative: &Path, mode: &str) -> Result<()> {
+    let abs = ftp_abs_path(server, relative);
+    run_ftp_quotes(server, &[format!("SITE CHMOD {mode} {abs}")])
+}
+
+fn rename_ftp(server: &Server, from_rel: &Path, to_rel: &Path) -> Result<()> {
+    let old_abs = ftp_abs_path(server, from_rel);
+    let new_abs = ftp_abs_path(server, to_rel);
+    run_ftp_quotes(
+        server,
+        &[format!("RNFR {old_abs}"), format!("RNTO {new_abs}")],
+    )
 }
 
 /// Classifies the entry via a LIST of its parent: `dir` for a directory,
@@ -1147,7 +1215,7 @@ fn run() -> Result<()> {
     }
 
     let command = args.command.clone().context(
-        "missing command: check | status | sync | upload | watch | ls | download | delete | validate | autodetect",
+        "missing command: check | status | sync | upload | watch | ls | download | delete | chmod | rename | copy | validate | autodetect",
     )?;
     let (config, project_root) = load_config(args.config_path.clone())?;
 
@@ -1200,6 +1268,38 @@ fn run() -> Result<()> {
                 args.allow_delete,
                 args.json,
             )?
+        }
+        "chmod" => {
+            let path = args
+                .remote_path
+                .clone()
+                .context("chmod requires --path")?;
+            let mode = args.mode.clone().context("chmod requires --mode")?;
+            chmod_server(server, &project_root, &path, &mode, args.json)?
+        }
+        "rename" => {
+            let path = args
+                .remote_path
+                .clone()
+                .context("rename requires --path")?;
+            let to = args
+                .to
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .context("rename requires --to")?;
+            rename_server(server, &project_root, &path, &to, args.json)?
+        }
+        "copy" => {
+            let path = args
+                .remote_path
+                .clone()
+                .context("copy requires --path")?;
+            let to = args
+                .to
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .context("copy requires --to")?;
+            copy_server(server, &project_root, &path, &to, args.recursive, args.json)?
         }
         other => bail!("unknown command: {other}"),
     }
@@ -2089,10 +2189,7 @@ fn delete_server(
             }
         }
         "ftp" | "ftps" => {
-            if recursive {
-                bail!("recursive delete is not supported over ftp; delete files individually");
-            }
-            delete_ftp(server, &relative)?;
+            delete_ftp(server, &relative, recursive)?;
         }
         "webdav" | "webdavs" => delete_webdav(server, &relative)?,
         other => bail!("unsupported protocol: {other}"),
@@ -2107,6 +2204,271 @@ fn delete_server(
         println!("{}", serde_json::to_string(&response)?);
     } else {
         println!("deleted {path}");
+    }
+    Ok(())
+}
+
+fn validate_octal_mode(mode: &str) -> Result<String> {
+    let trimmed = mode.trim();
+    if !(3..=4).contains(&trimmed.len()) || !trimmed.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        bail!("invalid permission mode '{mode}': expected 3 or 4 octal digits (e.g. 644 or 755)");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn chmod_server(
+    server: &Server,
+    project_root: &Path,
+    path: &str,
+    mode: &str,
+    json: bool,
+) -> Result<()> {
+    let mode = validate_octal_mode(mode)?;
+    let relative = normalize_relative_path(path)?;
+
+    match server.protocol.as_str() {
+        "local" | "in-place" => {
+            let base = match server.protocol.as_str() {
+                "in-place" => in_place_root(server, project_root)?,
+                _ => PathBuf::from(&server.remote_root),
+            };
+            let target = resolve_local_remote_path(&base.to_string_lossy(), &relative)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let parsed = u32::from_str_radix(&mode, 8)?;
+                fs::set_permissions(&target, fs::Permissions::from_mode(parsed))
+                    .with_context(|| format!("failed to chmod {}", target.display()))?;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = target;
+            }
+        }
+        "sftp" => {
+            let remote = sftp_remote_path(server, &relative);
+            let _ = run_ssh_capture(server, &format!("chmod {mode} {}", shell_quote(&remote)))?;
+        }
+        "ftp" | "ftps" => {
+            chmod_ftp(server, &relative, &mode)?;
+        }
+        "webdav" | "webdavs" => bail!("chmod is not supported over WebDAV"),
+        other => bail!("unsupported protocol: {other}"),
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&ChmodResponse {
+                server: server.name.clone(),
+                path: path.to_string(),
+                mode: mode.clone(),
+            })?
+        );
+    } else {
+        println!("chmod {mode} {path}");
+    }
+    Ok(())
+}
+
+fn rename_server(
+    server: &Server,
+    project_root: &Path,
+    from: &str,
+    to: &str,
+    json: bool,
+) -> Result<()> {
+    let from_rel = normalize_relative_path(from)?;
+    let to_rel = normalize_relative_path(to)?;
+
+    match server.protocol.as_str() {
+        "local" | "in-place" => {
+            let base = match server.protocol.as_str() {
+                "in-place" => in_place_root(server, project_root)?,
+                _ => PathBuf::from(&server.remote_root),
+            };
+            let src = resolve_local_remote_path(&base.to_string_lossy(), &from_rel)?;
+            let dst = resolve_local_remote_path(&base.to_string_lossy(), &to_rel)?;
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::rename(&src, &dst)
+                .with_context(|| format!("failed to rename {} -> {}", src.display(), dst.display()))?;
+        }
+        "sftp" => {
+            let src = sftp_remote_path(server, &from_rel);
+            let dst = sftp_remote_path(server, &to_rel);
+            let parent = Path::new(&dst)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let cmd = if !parent.is_empty() && parent != "/" {
+                format!(
+                    "mkdir -p {} && mv -- {} {}",
+                    shell_quote(&parent),
+                    shell_quote(&src),
+                    shell_quote(&dst)
+                )
+            } else {
+                format!("mv -- {} {}", shell_quote(&src), shell_quote(&dst))
+            };
+            let _ = run_ssh_capture(server, &cmd)?;
+        }
+        "ftp" | "ftps" => {
+            rename_ftp(server, &from_rel, &to_rel)?;
+        }
+        "webdav" | "webdavs" => {
+            let mut command = webdav_command(server)?;
+            let src_url = webdav_url(server, &from_rel.to_string_lossy().replace('\\', "/"), false)?;
+            let dst_url = webdav_url(server, &to_rel.to_string_lossy().replace('\\', "/"), false)?;
+            command.args(["-X", "MOVE", "-H", &format!("Destination: {dst_url}")]);
+            command.arg(src_url);
+            run_curl(command, server.curl_secret())?;
+        }
+        other => bail!("unsupported protocol: {other}"),
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&RenameResponse {
+                server: server.name.clone(),
+                from: from.to_string(),
+                to: to.to_string(),
+            })?
+        );
+    } else {
+        println!("renamed {from} -> {to}");
+    }
+    Ok(())
+}
+
+fn copy_local_recursive(src: &Path, dst: &Path) -> Result<()> {
+    if src.is_dir() {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            copy_local_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+    } else {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
+fn upload_local_tree(
+    server: &Server,
+    project_root: &Path,
+    local_dir: &Path,
+    remote_prefix: &Path,
+) -> Result<()> {
+    for entry in fs::read_dir(local_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let target_rel = remote_prefix.join(entry.file_name());
+        if path.is_dir() {
+            upload_local_tree(server, project_root, &path, &target_rel)?;
+        } else {
+            upload_file(server, project_root, &target_rel, &path, false)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_server(
+    server: &Server,
+    project_root: &Path,
+    from: &str,
+    to: &str,
+    recursive: bool,
+    json: bool,
+) -> Result<()> {
+    let from_rel = normalize_relative_path(from)?;
+    let to_rel = normalize_relative_path(to)?;
+
+    match server.protocol.as_str() {
+        "local" | "in-place" => {
+            let base = match server.protocol.as_str() {
+                "in-place" => in_place_root(server, project_root)?,
+                _ => PathBuf::from(&server.remote_root),
+            };
+            let src = resolve_local_remote_path(&base.to_string_lossy(), &from_rel)?;
+            let dst = resolve_local_remote_path(&base.to_string_lossy(), &to_rel)?;
+            copy_local_recursive(&src, &dst)?;
+        }
+        "sftp" => {
+            let src = sftp_remote_path(server, &from_rel);
+            let dst = sftp_remote_path(server, &to_rel);
+            let parent = Path::new(&dst)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let cmd = if !parent.is_empty() && parent != "/" {
+                format!(
+                    "mkdir -p {} && cp -R -- {} {}",
+                    shell_quote(&parent),
+                    shell_quote(&src),
+                    shell_quote(&dst)
+                )
+            } else {
+                format!("cp -R -- {} {}", shell_quote(&src), shell_quote(&dst))
+            };
+            let _ = run_ssh_capture(server, &cmd)?;
+        }
+        "ftp" | "ftps" => {
+            let is_dir = recursive || ftp_entry_is_dir(server, &from_rel).unwrap_or(false);
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp_root = env::temp_dir().join(format!(
+                "php-deploy-copy-{}-{}",
+                std::process::id(),
+                stamp
+            ));
+            fs::create_dir_all(&tmp_root)?;
+            let outcome = if is_dir {
+                let stage = tmp_root.join("dir");
+                download_directory(
+                    server,
+                    project_root,
+                    &from_rel.to_string_lossy().replace('\\', "/"),
+                    &stage,
+                )
+                .and_then(|_| upload_local_tree(server, project_root, &stage, &to_rel))
+            } else {
+                let stage = tmp_root.join("file");
+                download_ftp(server, &from_rel, &stage)
+                    .and_then(|_| upload_file(server, project_root, &to_rel, &stage, false))
+            };
+            let _ = fs::remove_dir_all(&tmp_root);
+            outcome?;
+        }
+        "webdav" | "webdavs" => {
+            let mut command = webdav_command(server)?;
+            let src_url = webdav_url(server, &from_rel.to_string_lossy().replace('\\', "/"), false)?;
+            let dst_url = webdav_url(server, &to_rel.to_string_lossy().replace('\\', "/"), false)?;
+            command.args(["-X", "COPY", "-H", &format!("Destination: {dst_url}")]);
+            command.arg(src_url);
+            run_curl(command, server.curl_secret())?;
+        }
+        other => bail!("unsupported protocol: {other}"),
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&CopyResponse {
+                server: server.name.clone(),
+                from: from.to_string(),
+                to: to.to_string(),
+            })?
+        );
+    } else {
+        println!("copied {from} -> {to}");
     }
     Ok(())
 }
@@ -3994,5 +4356,59 @@ mod tests {
         assert_eq!(fs::read(&remote_banking).unwrap(), b"<?php class Banking {}");
         assert!(remote_q1.exists(), "remote reports/Q1.php should exist");
         assert_eq!(fs::read(&remote_q1).unwrap(), b"<?php return 100;");
+    }
+
+    #[test]
+    fn parses_chmod_rename_and_copy_cli_args() {
+        let chmod_args = Args::parse(strings(&[
+            "chmod", "--server", "djak", "--path", "a/b.php", "--mode", "755",
+        ]))
+        .unwrap();
+        assert_eq!(chmod_args.command.as_deref(), Some("chmod"));
+        assert_eq!(chmod_args.remote_path.as_deref(), Some("a/b.php"));
+        assert_eq!(chmod_args.mode.as_deref(), Some("755"));
+
+        let rename_args = Args::parse(strings(&[
+            "rename", "--server", "djak", "--path", "a/old.php", "--to", "a/new.php",
+        ]))
+        .unwrap();
+        assert_eq!(rename_args.command.as_deref(), Some("rename"));
+        assert_eq!(rename_args.to, Some(PathBuf::from("a/new.php")));
+
+        let copy_args = Args::parse(strings(&[
+            "copy", "--server", "djak", "--path", "a/src.php", "--to", "a/dst.php", "--recursive",
+        ]))
+        .unwrap();
+        assert_eq!(copy_args.command.as_deref(), Some("copy"));
+        assert!(copy_args.recursive);
+    }
+
+    #[test]
+    fn validates_octal_modes() {
+        assert_eq!(validate_octal_mode("644").unwrap(), "644");
+        assert_eq!(validate_octal_mode("0755").unwrap(), "0755");
+        assert!(validate_octal_mode("789").is_err());
+        assert!(validate_octal_mode("75").is_err());
+        assert!(validate_octal_mode("abc").is_err());
+    }
+
+    #[test]
+    fn local_chmod_rename_copy_end_to_end() {
+        let root = scratch("chmod-rename-copy-root");
+        let remote = scratch("chmod-rename-copy-remote");
+        fs::create_dir_all(remote.join("sub")).unwrap();
+        fs::write(remote.join("sub/orig.php"), b"<?php echo 1;").unwrap();
+
+        let s = server(&format!(
+            r#"{{"name":"loc","protocol":"local","remote_root":"{}"}}"#,
+            remote.to_string_lossy().replace('\\', "/")
+        ));
+        chmod_server(&s, &root, "sub/orig.php", "644", false).unwrap();
+        copy_server(&s, &root, "sub/orig.php", "sub/copied.php", false, false).unwrap();
+        assert_eq!(fs::read(remote.join("sub/copied.php")).unwrap(), b"<?php echo 1;");
+
+        rename_server(&s, &root, "sub/copied.php", "sub/renamed.php", false).unwrap();
+        assert!(!remote.join("sub/copied.php").exists());
+        assert_eq!(fs::read(remote.join("sub/renamed.php")).unwrap(), b"<?php echo 1;");
     }
 }
