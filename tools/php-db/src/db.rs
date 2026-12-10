@@ -761,7 +761,20 @@ pub fn build_schema_command(
             )
         }
         Driver::Postgres => (pg_command(connection, PG_SCHEMA_SQL)?, None),
-        Driver::Mysql | Driver::MariaDb => (mysql_command(connection, "SHOW TABLES")?, None),
+        Driver::Mysql | Driver::MariaDb => {
+            let target = mysql_target(connection)?;
+            let sql = if target
+                .database
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            {
+                "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME"
+            } else {
+                "SHOW TABLES"
+            };
+            (mysql_command(connection, sql)?, None)
+        }
         Driver::SqlServer => (
             sqlserver_command(connection, SQLSERVER_SCHEMA_SQL, false)?,
             None,
@@ -896,11 +909,15 @@ fn run_mysql_php_fallback(command: &Command, stdin: Option<&str>) -> Result<Outp
     let php_code = r#"
 $host = getenv('PHP_DB_HOST') ?: '127.0.0.1';
 $port = getenv('PHP_DB_PORT') ?: '3306';
-$db = getenv('PHP_DB_NAME') ?: '';
+$db = trim(getenv('PHP_DB_NAME') ?: '');
 $user = getenv('PHP_DB_USER') ?: '';
 $pass = getenv('PHP_DB_PASS') ?: '';
 $socket = getenv('PHP_DB_SOCKET') ?: '';
-$dsn = $socket ? "mysql:unix_socket=$socket;dbname=$db;charset=utf8mb4" : "mysql:host=$host;port=$port;dbname=$db;charset=utf8mb4";
+if (!$socket && strcasecmp($host, 'localhost') === 0) {
+    $host = '127.0.0.1';
+}
+$dbPart = $db !== '' ? "dbname=$db;" : '';
+$dsn = $socket ? "mysql:unix_socket=$socket;{$dbPart}charset=utf8mb4" : "mysql:host=$host;port=$port;{$dbPart}charset=utf8mb4";
 try {
     $pdo = new PDO($dsn, $user, $pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
     $sql = file_get_contents('php://stdin');
@@ -1457,9 +1474,14 @@ fn mysql_command(connection: &Connection, sql: &str) -> Result<Command> {
     if let Some(socket) = &target.socket {
         command.arg("--socket").arg(socket);
     } else {
-        command
-            .arg("-h")
-            .arg(target.host.as_deref().unwrap_or("localhost"));
+        let host = target.host.as_deref().unwrap_or("localhost");
+        // MySQL CLI treats `-h localhost` as a Unix domain socket and silently
+        // ignores `-P <port>`. Match PhpStorm/JDBC behavior by forcing TCP when
+        // no explicit socket was configured.
+        if host.eq_ignore_ascii_case("localhost") || target.port.is_some() {
+            command.arg("--protocol=TCP");
+        }
+        command.arg("-h").arg(host);
         if let Some(port) = target.port {
             command.arg("-P").arg(port.to_string());
         }
@@ -1467,7 +1489,12 @@ fn mysql_command(connection: &Connection, sql: &str) -> Result<Command> {
     if let Some(user) = &target.user {
         command.arg("-u").arg(user);
     }
-    if let Some(database) = &target.database {
+    if let Some(database) = target
+        .database
+        .as_deref()
+        .map(str::trim)
+        .filter(|db| !db.is_empty())
+    {
         command.arg("-D").arg(database);
     }
     if target.ssl {
@@ -2198,6 +2225,23 @@ mod tests {
             .any(|arg| arg == "postgres://app@db:5432/app?sslmode=require"));
         assert!(!args.join(" ").contains("s3cret"));
         assert_eq!(env_value(&command, "PGPASSWORD").as_deref(), Some("s3cret"));
+    }
+
+    #[test]
+    fn mysql_command_forces_tcp_on_localhost_and_skips_empty_database() {
+        let connection = connection(
+            r#"{"name":"local","driver":"mysql","host":"localhost","port":3306,"user":"root","database":""}"#,
+        );
+        let (command, _) = build_query_command(&connection, Path::new("."), "SELECT 1").unwrap();
+        let cmd_args = args(&command);
+        assert!(cmd_args.iter().any(|arg| arg == "--protocol=TCP"));
+        assert!(cmd_args.windows(2).any(|pair| pair == ["-h", "localhost"]));
+        assert!(cmd_args.windows(2).any(|pair| pair == ["-P", "3306"]));
+        assert!(!cmd_args.iter().any(|arg| arg == "-D"));
+
+        let (schema_cmd, _) = build_schema_command(&connection, Path::new(".")).unwrap();
+        let schema_args = args(&schema_cmd);
+        assert!(!schema_args.iter().any(|arg| arg == "SHOW TABLES"));
     }
 
     #[test]
