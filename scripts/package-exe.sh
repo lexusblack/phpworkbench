@@ -43,6 +43,13 @@ elif [ "${ALLOW_MISSING_BINARIES:-0}" != "1" ]; then
     exit 1
 fi
 
+if [ -f "$BIN_SRC_DIR/cli.exe" ]; then
+    cp "$BIN_SRC_DIR/cli.exe" "$FILES_DIR/bin/cli.exe"
+elif [ "${ALLOW_MISSING_BINARIES:-0}" != "1" ]; then
+    echo "Error: compiled Windows CLI helper not found at $BIN_SRC_DIR/cli.exe" >&2
+    exit 1
+fi
+
 for extra in conpty.dll OpenConsole.exe; do
     if [ -f "$BIN_SRC_DIR/$extra" ]; then
         cp "$BIN_SRC_DIR/$extra" "$FILES_DIR/bin/$extra"

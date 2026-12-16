@@ -95,13 +95,14 @@ jobs:
           $env:RELEASE_CHANNEL = "stable"
           $env:ZED_BUNDLE = "true"
           $env:CARGO_INCREMENTAL = "0"
-          cargo --config .cargo/bundle-config.toml build --release --package zed --bin zed
+          cargo --config .cargo/bundle-config.toml build --release --package zed --bin zed --package cli --bin cli
 
       - name: Stage Windows PE binaries
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/windows/bin | Out-Null
           Copy-Item -Force vendor/zed/target/release/zed.exe dist/windows/bin/PhpWorkbench.exe
+          Copy-Item -Force vendor/zed/target/release/cli.exe dist/windows/bin/cli.exe
           foreach ($tool in @("php-db", "php-deploy", "php-http")) {
             Copy-Item -Force "tools/$tool/target/release/$tool.exe" "dist/windows/bin/$tool.exe"
           }
