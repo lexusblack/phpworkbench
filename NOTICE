@@ -1,0 +1,13 @@
+PhpWorkbench
+Copyright (c) 2025-2026 PhpWorkbench contributors
+
+This product includes design tokens, visual layout inspiration, and icon assets
+adapted from OpenIDEA and the JetBrains IntelliJ Platform (New UI "Islands" /
+expui icon set), licensed under the Apache License, Version 2.0:
+
+- OpenIDEA (https://github.com/l0ng-ai/openidea)
+  Licensed under the Apache License, Version 2.0.
+- JetBrains IntelliJ Platform expui icons (https://github.com/JetBrains/intellij-community)
+  Copyright 2000-2026 JetBrains s.r.o. and contributors.
+  Licensed under the Apache License, Version 2.0.
+  You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.

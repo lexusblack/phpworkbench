@@ -1,5 +1,9 @@
 {
-  "theme": "PhpStorm Dark",
+  "theme": {
+    "mode": "dark",
+    "light": "PhpStorm Islands Light",
+    "dark": "PhpStorm Dark"
+  },
   "file_scan_exclusions": [
     "**/.git",
     "**/.svn",
@@ -19,10 +23,11 @@
   "go_to_definition_fallback": "none",
   "lsp_results_location": "picker",
   "buffer_font_family": "JetBrains Mono",
-  "buffer_font_size": 16,
+  "buffer_font_size": 13,
+  "buffer_line_height": "comfortable",
   "ui_font_family": ".SystemUIFont",
-  "ui_font_size": 16,
-  "git_commit_buffer_font_size": 15,
+  "ui_font_size": 13,
+  "git_commit_buffer_font_size": 13,
   "tab_size": 4,
   "hard_tabs": false,
   "preferred_line_length": 120,
@@ -50,7 +55,7 @@
     "dock": "left",
     "button": true,
     "default_width": 260,
-    "entry_spacing": "comfortable",
+    "entry_spacing": "standard",
     "file_icons": true
   },
   "outline_panel": {
