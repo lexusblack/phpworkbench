@@ -25,6 +25,7 @@
   "buffer_font_family": "JetBrains Mono",
   "buffer_font_size": 13,
   "buffer_line_height": "comfortable",
+  "bottom_dock_layout": "full",
   "ui_font_family": ".SystemUIFont",
   "ui_font_size": 13,
   "git_commit_buffer_font_size": 13,
