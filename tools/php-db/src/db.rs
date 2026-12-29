@@ -769,7 +769,7 @@ pub fn build_schema_command(
                 .map(str::trim)
                 .is_none_or(str::is_empty)
             {
-                "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME"
+                "SELECT CONCAT(TABLE_SCHEMA, '.', TABLE_NAME) FROM information_schema.TABLES WHERE TABLE_SCHEMA NOT IN ('mysql','information_schema','performance_schema','sys') ORDER BY TABLE_SCHEMA, TABLE_NAME"
             } else {
                 "SHOW TABLES"
             };
