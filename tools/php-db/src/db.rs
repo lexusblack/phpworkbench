@@ -676,7 +676,18 @@ pub fn views(connection: &Connection, base: &Path) -> Result<Schema> {
             ))
         }
         Driver::Mysql | Driver::MariaDb => {
-            let (command, _) = build_query_command(connection, base, MYSQL_VIEWS_SQL)?;
+            let target = mysql_target(connection)?;
+            let sql = if target
+                .database
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            {
+                MYSQL_ALL_VIEWS_SQL
+            } else {
+                MYSQL_VIEWS_SQL
+            };
+            let (command, _) = build_query_command(connection, base, sql)?;
             let output = run(command, driver.client(), None)?;
             Ok(schema_from_tsv(&String::from_utf8_lossy(&output.stdout)))
         }
@@ -769,7 +780,7 @@ pub fn build_schema_command(
                 .map(str::trim)
                 .is_none_or(str::is_empty)
             {
-                "SELECT CONCAT(TABLE_SCHEMA, '.', TABLE_NAME) FROM information_schema.TABLES WHERE TABLE_SCHEMA NOT IN ('mysql','information_schema','performance_schema','sys') ORDER BY TABLE_SCHEMA, TABLE_NAME"
+                "SELECT CONCAT(TABLE_SCHEMA, '.', TABLE_NAME) FROM information_schema.TABLES ORDER BY TABLE_SCHEMA, TABLE_NAME"
             } else {
                 "SHOW TABLES"
             };
@@ -1534,8 +1545,7 @@ ORDER BY name";
 
 const MYSQL_DATABASES_SQL: &str = "\
 SELECT SCHEMA_NAME FROM information_schema.SCHEMATA
-WHERE SCHEMA_NAME NOT IN ('mysql','information_schema','performance_schema','sys')
-ORDER BY SCHEMA_NAME";
+ORDER BY CASE WHEN SCHEMA_NAME IN ('information_schema','mysql','performance_schema','sys') THEN 1 ELSE 0 END, SCHEMA_NAME";
 
 const PG_DATABASES_SQL: &str = "\
 SELECT datname FROM pg_database WHERE NOT datistemplate ORDER BY datname";
@@ -1551,6 +1561,10 @@ WHERE TABLE_SCHEMA NOT IN ('sys', 'INFORMATION_SCHEMA')
 ORDER BY name";
 
 const MYSQL_VIEWS_SQL: &str = "SHOW FULL TABLES WHERE Table_type = 'VIEW'";
+
+const MYSQL_ALL_VIEWS_SQL: &str = "\
+SELECT CONCAT(TABLE_SCHEMA, '.', TABLE_NAME) FROM information_schema.VIEWS
+ORDER BY TABLE_SCHEMA, TABLE_NAME";
 
 const PG_VIEWS_SQL: &str = "\
 SELECT c.relname AS name
@@ -2463,6 +2477,22 @@ mod tests {
             let argv = args(&command);
             assert!(argv.iter().any(|arg| arg.contains(&sql[..12])), "{json}");
         }
+        assert!(
+            !MYSQL_DATABASES_SQL.contains("NOT IN"),
+            "MySQL database discovery must include system schemas when present"
+        );
+    }
+
+    #[test]
+    fn mysql_empty_database_schema_includes_all_schemas() {
+        let c = connection(r#"{"name":"my","driver":"mysql","host":"localhost","port":3306,"user":"root"}"#);
+        let (command, _) = build_schema_command(&c, Path::new(".")).unwrap();
+        let argv = args(&command);
+        let sql = argv.iter().find(|arg| arg.contains("information_schema.TABLES")).unwrap();
+        assert!(
+            !sql.contains("NOT IN"),
+            "Empty-database MySQL schema query should list tables across all schemas: {sql}"
+        );
     }
 
     #[test]
